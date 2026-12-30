@@ -7,18 +7,16 @@
 #   sudo bash install.sh update | backup | restore | info | uninstall
 #
 # 可选参数 / 环境变量：
-#   --official           不从源码编译，直接用上游镜像 ghcr.io/yetone/magpie:latest（不含你 fork 里的改动）
+#   --official           改用上游镜像 ghcr.io/yetone/magpie:latest（不含你 fork 里的改动）
 #   CF_API_TOKEN=xxx     域名托管在 Cloudflare 时，自动创建 A 记录（仅 DNS，不开代理）
-#   REPO=... BRANCH=...  换源码仓库或分支
+#   FORK_IMAGE=...       换镜像地址（默认由 fork 的 GitHub Actions 编译；VPS 上从不编译）
 set -Eeuo pipefail
 
-REPO="${REPO:-https://github.com/Eystasy/magpie.git}"
-BRANCH="${BRANCH:-main}"
 RAW_URL="https://raw.githubusercontent.com/Eystasy/magpie/main/deploy/install.sh"
+FORK_IMAGE="${FORK_IMAGE:-ghcr.io/eystasy/magpie:edge}"
 OFFICIAL_IMAGE="ghcr.io/yetone/magpie:latest"
 
 APP_DIR="/opt/magpie"
-SRC_DIR="$APP_DIR/src"
 CONFIG_DIR="$APP_DIR/config"
 ENV_FILE="$APP_DIR/magpie.env"       # 容器环境变量（含网页 key）
 STATE_FILE="$APP_DIR/install.state"  # 域名、镜像来源、当前镜像
@@ -28,23 +26,16 @@ CMD_FILE="/usr/local/bin/magpie"
 CADDYFILE="/etc/caddy/Caddyfile"
 SITE="/etc/caddy/conf.d/magpie.caddy"
 NAME="magpie"
-SWAP_FILE="/swapfile-magpie-build"
+OLD_SWAP="/swapfile-magpie-build"   # 旧版脚本编译时用的临时 swap
 
 DOMAIN=""
-MODE=""            # source | official
+MODE=""            # fork | official
 LOCAL_ONLY="false"
 IMAGE=""
 
 say()  { printf '\n\033[1;36m[magpie] %s\033[0m\n' "$*"; }
 warn() { printf '\033[1;33m注意：%s\033[0m\n' "$*" >&2; }
 fail() { printf '\n\033[1;31m错误：%s\033[0m\n' "$*" >&2; exit 1; }
-
-remove_swap() {
-  [[ -f "$SWAP_FILE" ]] || return 0
-  swapoff "$SWAP_FILE" 2>/dev/null || true
-  rm -f "$SWAP_FILE"
-}
-trap remove_swap EXIT
 
 state_get() { [[ -f "$STATE_FILE" ]] && sed -n "s/^$1=//p" "$STATE_FILE" | head -n1 || true; }
 save_state() {
@@ -63,56 +54,29 @@ install_deps() {
   say '安装系统依赖'
   export DEBIAN_FRONTEND=noninteractive
   apt-get update
-  apt-get install -y ca-certificates curl git openssl python3 iproute2
+  apt-get install -y ca-certificates curl openssl python3 iproute2
   command -v docker >/dev/null || fail '没有找到 docker。'
   docker info >/dev/null 2>&1 || systemctl start docker || fail 'Docker 服务没有运行。'
-  # Dockerfile 用了 COPY --link，需要 BuildKit（buildx）
-  if [[ "$MODE" == source ]] && ! docker buildx version >/dev/null 2>&1; then
-    apt-get install -y docker-buildx-plugin || apt-get install -y docker-buildx ||
-      fail '无法安装 docker buildx，请手动安装，或加 --official 使用官方镜像。'
-  fi
 }
 
-# 内存不足时编译 Go 会被系统杀掉：临时加 4G swap，脚本退出时删除
-ensure_swap() {
-  local total free
-  total=$(awk '/^(MemTotal|SwapTotal):/ {s+=$2} END {print int(s/1024)}' /proc/meminfo)
-  ((total < 5000)) || return 0
-  free=$(df -Pm / | awk 'NR==2 {print $4}')
-  ((free > 9000)) || { warn "内存+swap 只有 ${total}MB，磁盘不足以临时加 swap；编译如果失败，请改用 --official。"; return 0; }
-  say "内存较小（${total}MB），临时增加 4G swap"
-  remove_swap
-  if fallocate -l 4G "$SWAP_FILE" && chmod 600 "$SWAP_FILE" && mkswap "$SWAP_FILE" >/dev/null && swapon "$SWAP_FILE"; then
-    return 0
+# 清理旧版脚本在本机编译时留下的东西
+cleanup_old_build() {
+  if [[ -f "$OLD_SWAP" ]]; then
+    swapoff "$OLD_SWAP" 2>/dev/null || true
+    rm -f "$OLD_SWAP" || warn "$OLD_SWAP 仍在使用，重启后可手动删除。"
   fi
-  rm -f "$SWAP_FILE"
-  warn '临时 swap 创建失败（部分虚拟化环境不支持），继续尝试编译。'
+  rm -rf "$APP_DIR/src" "$APP_DIR/src.new"
 }
 
 # 得到要运行的镜像，结果写入 IMAGE
 prepare_image() {
-  if [[ "$MODE" == official ]]; then
-    say '拉取官方镜像'
-    docker pull "$OFFICIAL_IMAGE" || fail '拉取镜像失败。'
-    # 固定到本次拉到的版本，更新失败时才能回到旧版本
-    IMAGE="magpie-official:$(date +%Y%m%d%H%M%S)"
-    docker tag "$OFFICIAL_IMAGE" "$IMAGE"
-    return 0
-  fi
-  say "下载源码：$REPO（$BRANCH）"
-  rm -rf "$SRC_DIR.new"
-  git clone --depth 1 --branch "$BRANCH" "$REPO" "$SRC_DIR.new" || fail '下载源码失败。'
-  rm -rf "$SRC_DIR"
-  mv "$SRC_DIR.new" "$SRC_DIR"
-  local sha
-  sha=$(git -C "$SRC_DIR" rev-parse --short HEAD)
-  IMAGE="magpie-fork:$sha-$(date +%Y%m%d%H%M%S)"
-  [[ $(df -Pm / | awk 'NR==2 {print $4}') -gt 5000 ]] || warn '根分区剩余不足 5GB，编译可能失败。'
-  ensure_swap
-  say '编译镜像（首次大约需要几分钟到十几分钟）'
-  DOCKER_BUILDKIT=1 docker build -t "$IMAGE" "$SRC_DIR" ||
-    fail '镜像编译失败，现有服务未改动。可改用 --official。'
-  remove_swap
+  local ref="$FORK_IMAGE"
+  [[ "$MODE" != official ]] || ref="$OFFICIAL_IMAGE"
+  say "拉取镜像：$ref"
+  docker pull "$ref" || fail "拉取镜像失败。请确认 GitHub 上的 Docker 工作流已成功跑完，并且 magpie 镜像包已设为 Public。现有服务未改动。"
+  # 固定到本次拉到的版本，更新失败时才能回到旧版本
+  IMAGE="magpie-$MODE:$(date +%Y%m%d%H%M%S)"
+  docker tag "$ref" "$IMAGE"
 }
 
 # ---------- 容器 ----------
@@ -246,17 +210,18 @@ CADDY
 }
 
 # ---------- 快捷命令与信息 ----------
-# 把脚本存一份到本机，以后输入 magpie 打开菜单
+# 把脚本存一份到本机，以后输入 magpie 打开菜单；传 latest 时先取仓库里的最新版
 install_command() {
-  local self="${BASH_SOURCE[0]:-}"
-  if [[ -f "$SRC_DIR/deploy/install.sh" ]]; then
-    install -m 700 "$SRC_DIR/deploy/install.sh" "$APP_DIR/install.sh"
-  elif [[ -f "$self" ]]; then
+  local self="${BASH_SOURCE[0]:-}" new="$APP_DIR/install.sh.new"
+  if [[ "${1:-}" != latest && -f "$self" ]]; then
     [[ "$self" -ef "$APP_DIR/install.sh" ]] || install -m 700 "$self" "$APP_DIR/install.sh"
-  elif ! curl -fsSL "$RAW_URL" -o "$APP_DIR/install.sh"; then
-    warn '没能保存安装脚本，跳过创建快捷命令。'
-    return 0
+  elif curl -fsSL "$RAW_URL" -o "$new" && [[ -s "$new" ]] && bash -n "$new"; then
+    install -m 700 "$new" "$APP_DIR/install.sh"
+  else
+    warn '没能下载安装脚本，沿用现有版本。'
   fi
+  rm -f "$new"
+  [[ -f "$APP_DIR/install.sh" ]] || return 0
   if [[ -e "$CMD_FILE" ]] && ! grep -q 'magpie-deploy-shortcut' "$CMD_FILE" 2>/dev/null; then
     warn "$CMD_FILE 已被其他程序占用，跳过快捷命令；请用 bash $APP_DIR/install.sh"
     return 0
@@ -315,7 +280,7 @@ ask_domain() {
 
 do_install() {
   [[ -n "$MODE" ]] || MODE=$(state_get MODE)
-  MODE=${MODE:-source}
+  [[ "$MODE" == official ]] || MODE=fork
   ask_domain
   DOMAIN=${DOMAIN,,}
   if [[ -n "$DOMAIN" ]]; then
@@ -324,6 +289,7 @@ do_install() {
       fail "$DOMAIN 似乎已被其他站点使用（/etc/caddy/conf.d/），请换一个子域名。"
     fi
   fi
+  cleanup_old_build
   install_deps
   if ! container_exists; then
     ! port_busy 3425 && ! port_busy 3430 || fail '端口 3425 或 3430 已被占用。'
@@ -399,7 +365,7 @@ do_update() {
   load_state
   local previous="$IMAGE" img
   install_deps
-  prepare_image          # 先编译成功，再动线上服务
+  prepare_image          # 先拉取成功，再动线上服务
   say '备份数据'
   make_backup
   say '切换到新版本'
@@ -414,7 +380,7 @@ do_update() {
   for img in $(docker images --format '{{.Repository}}:{{.Tag}}' | grep -E '^magpie-(fork|official):' || true); do
     [[ "$img" == "$IMAGE" || "$img" == "$previous" ]] || docker rmi "$img" >/dev/null 2>&1 || true
   done
-  install_command
+  install_command latest
   say '更新完成'
 }
 
